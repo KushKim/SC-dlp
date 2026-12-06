@@ -8,7 +8,6 @@ import {
   Disc3,
   FolderOpen,
   Home,
-  Library,
   ListMusic,
   LoaderCircle,
   Play,
@@ -45,6 +44,7 @@ type AppSettings = {
 };
 type ToolStatus = { available: boolean; version: string | null; error: string | null };
 type EngineStatus = { ytDlp: ToolStatus; ffmpeg: ToolStatus };
+type EnsureEngines = (needYtDlp: boolean, needFfmpeg: boolean) => Promise<boolean>;
 type TrackMetadata = { url: string; title: string; sourceId: string | null; artist: string | null; duration: number | null; selected: boolean };
 type PlaylistAnalysis = { tracks: TrackMetadata[]; playlistName: string | null; totalEntries: number; skippedEntries: number; warning: string | null };
 type AnalysisProgress = { id: string; processed: number; total: number | null };
@@ -65,8 +65,8 @@ type DownloadJob = {
   error: string | null;
   outputPath: string | null;
 };
-type LibraryFile = { path: string; name: string; size: number; modified: number | null };
 type QueueResult = { jobs: DownloadJob[]; skippedDuplicates: number };
+type EngineInstallProgress = { tool: string; phase: string; downloaded: number; total: number };
 type UpdateState = {
   update: Update | null;
   checking: boolean;
@@ -83,15 +83,52 @@ function useText() {
   return (korean: string, english: string) => language === 'ko' ? korean : english;
 }
 
+function engineInstallConfirmation(language: Language, ytDlp: boolean, ffmpeg: boolean) {
+  const tools = [
+    ...(ytDlp ? ['yt-dlp'] : []),
+    ...(ffmpeg ? ['FFmpeg (LGPL Windows build, about 80 MB)'] : []),
+  ].join(', ');
+  const message = language === 'ko'
+    ? `${tools} 엔진이 없습니다. yt-dlp는 yt-dlp/yt-dlp, FFmpeg는 FFmpeg-Builds/FFmpeg-Builds의 LGPL Windows 공유 빌드에서 내려받아 앱 데이터 폴더에 설치할까요? SHA-256을 확인하며 관리자 권한은 필요하지 않습니다.`
+    : `${tools} is missing. Install it in the app data folder? yt-dlp comes from yt-dlp/yt-dlp; FFmpeg is the LGPL Windows shared build from FFmpeg-Builds/FFmpeg-Builds. SHA-256 is verified; administrator privileges are not required.`;
+  return window.confirm(message);
+}
+
+async function ensureEngineAvailability(
+  needYtDlp: boolean,
+  needFfmpeg: boolean,
+  language: Language,
+  onProgress: (progress: EngineInstallProgress | null) => void,
+  onStatusChange: (status: EngineStatus) => void,
+): Promise<boolean> {
+  const current = await invoke<EngineStatus>('get_engine_status');
+  onStatusChange(current);
+  const installYtDlp = needYtDlp && !current.ytDlp.available;
+  const installFfmpeg = needFfmpeg && !current.ffmpeg.available;
+  if (!installYtDlp && !installFfmpeg) return true;
+  if (!engineInstallConfirmation(language, installYtDlp, installFfmpeg)) return false;
+
+  onProgress({ tool: '', phase: 'preparing', downloaded: 0, total: 0 });
+  let unlisten: (() => void) | undefined;
+  try {
+    unlisten = await listen<EngineInstallProgress>('engine-install-progress', ({ payload }) => {
+      onProgress(payload);
+    });
+    const installed = await invoke<EngineStatus>('install_missing_engines', {
+      needYtDlp: installYtDlp,
+      needFfmpeg: installFfmpeg,
+    });
+    onStatusChange(installed);
+    return true;
+  } finally {
+    unlisten?.();
+    onProgress(null);
+  }
+}
+
 function formatDuration(seconds: number | null, language: Language) {
   if (seconds === null) return language === 'ko' ? '길이 정보 없음' : 'Duration unavailable';
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
-}
-
-function formatFileSize(bytes: number) {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 const statusLabels: Record<JobStatus, { ko: string; en: string }> = {
@@ -105,8 +142,8 @@ const ANALYSIS_PAGE_SIZE = 100;
 
 const pages: Record<string, { ko: Page; en: Page }> = {
   '/': {
-    ko: { title: '대시보드', subtitle: '다운로드와 라이브러리 상태를 확인하세요.', icon: Home },
-    en: { title: 'Dashboard', subtitle: 'Overview of downloads and your library.', icon: Home },
+    ko: { title: '대시보드', subtitle: '다운로드 작업 상태를 확인하세요.', icon: Home },
+    en: { title: 'Dashboard', subtitle: 'Overview of your download activity.', icon: Home },
   },
   '/playlist': {
     ko: { title: '플레이리스트', subtitle: 'SoundCloud 링크에서 트랙 정보를 불러옵니다.', icon: ListMusic },
@@ -115,10 +152,6 @@ const pages: Record<string, { ko: Page; en: Page }> = {
   '/downloads': {
     ko: { title: '다운로드', subtitle: '대기열과 작업 상태를 관리합니다.', icon: ArrowDownToLine },
     en: { title: 'Downloads', subtitle: 'Manage the queue and download status.', icon: ArrowDownToLine },
-  },
-  '/library': {
-    ko: { title: '라이브러리', subtitle: '다운로드한 음악을 모아보고 관리합니다.', icon: Library },
-    en: { title: 'Library', subtitle: 'Browse and manage downloaded audio.', icon: Library },
   },
   '/settings': {
     ko: { title: '설정', subtitle: '앱 환경과 다운로드 기본값을 설정합니다.', icon: Settings },
@@ -130,7 +163,6 @@ const nav = [
   { to: '/', ko: '대시보드', en: 'Dashboard', icon: Home },
   { to: '/playlist', ko: '플레이리스트', en: 'Playlist', icon: ListMusic },
   { to: '/downloads', ko: '다운로드', en: 'Downloads', icon: ArrowDownToLine },
-  { to: '/library', ko: '라이브러리', en: 'Library', icon: Library },
   { to: '/settings', ko: '설정', en: 'Settings', icon: Settings },
 ];
 
@@ -151,7 +183,6 @@ function EmptyState({ title, description }: { title: string; description: string
 function Dashboard() {
   const t = useText();
   const [jobs, setJobs] = useState<DownloadJob[] | null>(null);
-  const [libraryCount, setLibraryCount] = useState<number | null>(null);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -159,9 +190,6 @@ function Dashboard() {
     invoke<DownloadJob[]>('get_download_jobs')
       .then((value) => { if (active) setJobs(value); })
       .catch((cause: unknown) => { if (active) setError(String(cause)); });
-    invoke<LibraryFile[]>('get_library_files')
-      .then((files) => { if (active) setLibraryCount(files.length); })
-      .catch(() => { if (active) setLibraryCount(null); });
     return () => { active = false; };
   }, []);
 
@@ -169,14 +197,13 @@ function Dashboard() {
     [t('전체 작업', 'Total jobs'), String(jobs.length), t('실제 대기열 기록', 'Actual queue records')],
     [t('완료', 'Completed'), String(jobs.filter((job) => job.status === 'completed').length), t('완료된 작업', 'Completed jobs')],
     [t('진행/대기', 'Active/queued'), String(jobs.filter((job) => job.status === 'queued' || job.status === 'downloading').length), t('활성 작업', 'Active jobs')],
-    [t('라이브러리', 'Library'), libraryCount === null ? '—' : String(libraryCount), t('오디오 파일', 'Audio files')],
   ] : [];
 
   return (
     <div className="space-y-6">
       {error && <p role="alert" className="rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300">{error}</p>}
       {jobs && (
-        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {counts.map(([label, value, note]) => (
             <Card key={label}>
               <p className="text-sm text-zinc-500">{label}</p>
@@ -211,7 +238,7 @@ function Dashboard() {
   );
 }
 
-function Playlist() {
+function Playlist({ ensureEngines }: { ensureEngines: EnsureEngines }) {
   const t = useText();
   const language = useContext(LanguageContext);
   const navigate = useNavigate();
@@ -244,9 +271,13 @@ function Playlist() {
     setCancelingAnalysis(false);
     cancelRequested.current = false;
     const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    setAnalysisId(id);
     let unlisten: (() => void) | undefined;
     try {
+      if (!await ensureEngines(true, false)) {
+        setMessage(t('엔진 설치를 취소했습니다.', 'Engine installation was cancelled.'));
+        return;
+      }
+      setAnalysisId(id);
       unlisten = await listen<AnalysisProgress>('playlist-analysis-progress', ({ payload }) => {
         if (payload.id === id) setAnalysisProgress(payload);
       });
@@ -284,6 +315,12 @@ function Playlist() {
     setError('');
     setMessage('');
     try {
+      const settings = await invoke<AppSettings>('get_settings');
+      const needsFfmpeg = settings.audioFormat === 'mp3' || settings.embedArtwork || settings.embedMetadata;
+      if (!await ensureEngines(true, needsFfmpeg)) {
+        setMessage(t('엔진 설치를 취소했습니다.', 'Engine installation was cancelled.'));
+        return;
+      }
       const result = await invoke<QueueResult>('queue_downloads', { tracks, playlistName });
       setMessage(t(
         `${result.jobs.length}개 작업을 추가하고 중복 ${result.skippedDuplicates}개를 건너뛰었습니다.`,
@@ -596,98 +633,15 @@ function Downloads() {
   );
 }
 
-function LibraryPage() {
-  const t = useText();
-  const [files, setFiles] = useState<LibraryFile[]>([]);
-  const [query, setQuery] = useState('');
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(true);
-
-  async function refresh() {
-    try {
-      setFiles(await invoke<LibraryFile[]>('get_library_files'));
-      setError('');
-    } catch (cause) {
-      setError(String(cause));
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  useEffect(() => { void refresh(); }, []);
-
-  async function openFolder() {
-    try {
-      await invoke('open_library_folder');
-    } catch (cause) {
-      setError(String(cause));
-    }
-  }
-
-  async function deleteFile(file: LibraryFile) {
-    if (!window.confirm(t(`"${file.name}" 파일을 삭제할까요? 이 작업은 되돌릴 수 없습니다.`, `Delete "${file.name}"? This action cannot be undone.`))) return;
-    try {
-      await invoke('delete_library_file', { path: file.path });
-      await refresh();
-    } catch (cause) {
-      setError(String(cause));
-    }
-  }
-
-  const visibleFiles = files.filter((file) => file.name.toLowerCase().includes(query.trim().toLowerCase()));
-
-  return (
-    <div className="space-y-5">
-      {error && <p role="alert" className="whitespace-pre-line rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300">{error}</p>}
-      <Card>
-        <div className="flex flex-col gap-3 sm:flex-row">
-          <label className="relative min-w-0 flex-1">
-            <span className="sr-only">{t('제목 또는 아티스트 검색', 'Search title or artist')}</span>
-            <Search size={16} className="absolute left-3 top-3.5 text-zinc-500" />
-            <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t('파일명(제목·아티스트) 검색', 'Search filename (title or artist)')} className="h-11 w-full rounded-xl border border-white/10 bg-black/20 pl-10 pr-3 text-sm text-white placeholder:text-zinc-600" />
-          </label>
-          <button type="button" onClick={() => void refresh()} className="rounded-xl border border-white/10 px-4 py-2 text-sm text-zinc-300 hover:bg-white/5">{t('새로고침', 'Refresh')}</button>
-          <button type="button" onClick={() => void openFolder()} className="inline-flex items-center justify-center gap-2 rounded-xl border border-white/10 px-4 py-2 text-sm text-zinc-300 hover:bg-white/5">
-            <FolderOpen size={16} /> {t('다운로드 폴더 열기', 'Open download folder')}
-          </button>
-        </div>
-        <p className="mt-3 text-xs text-zinc-600">{t('설정된 다운로드 폴더의 오디오 파일만 표시하고 삭제할 수 있습니다.', 'Only audio files in the configured download folder can be viewed and deleted.')}</p>
-      </Card>
-      {loading && <EmptyState title={t('라이브러리를 불러오는 중', 'Loading library')} description={t('설정된 다운로드 폴더를 검색하고 있습니다.', 'Searching the configured download folder.')} />}
-      {!loading && visibleFiles.length === 0 && <EmptyState title={t('오디오 파일이 없습니다', 'No audio files')} description={query ? t('검색어와 일치하는 파일이 없습니다.', 'No files match your search.') : t('완료된 다운로드가 설정된 폴더에 나타납니다.', 'Completed downloads will appear in the configured folder.')} />}
-      <div className="space-y-3">
-        {visibleFiles.map((file) => (
-          <Card key={file.path} className="flex flex-wrap items-center gap-3">
-            <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-brand/10 text-brand"><Disc3 size={19} /></div>
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-sm font-medium text-white">{file.name}</p>
-              <p className="mt-1 text-xs text-zinc-500">
-                {formatFileSize(file.size)}
-                {file.modified ? ` · ${new Date(file.modified * 1000).toLocaleDateString()}` : ''}
-              </p>
-            </div>
-            <button type="button" onClick={() => void invoke('open_library_file', { path: file.path }).catch((cause: unknown) => setError(String(cause)))} className="rounded-lg border border-white/10 p-2 text-zinc-400 hover:text-white" aria-label={t('파일 열기', 'Open file')}>
-              <Play size={16} />
-            </button>
-            <button type="button" onClick={() => void openFolder()} className="rounded-lg border border-white/10 p-2 text-zinc-400 hover:text-white" aria-label={t('폴더 열기', 'Open folder')}>
-              <FolderOpen size={16} />
-            </button>
-            <button type="button" onClick={() => void deleteFile(file)} className="rounded-lg border border-white/10 p-2 text-zinc-400 hover:text-red-300" aria-label={t('파일 삭제', 'Delete file')}>
-              <Trash2 size={16} />
-            </button>
-          </Card>
-        ))}
-      </div>
-    </div>
-  );
-}
 function SettingsPage({
+  ensureEngines,
   onEngineStatusChange,
   onLanguageChange,
   updateState,
   onCheckUpdates,
   onInstallUpdate,
 }: {
+  ensureEngines: EnsureEngines;
   onEngineStatusChange: (status: EngineStatus) => void;
   onLanguageChange: (language: Language) => void;
   updateState: UpdateState;
@@ -745,6 +699,11 @@ function SettingsPage({
     setSaved(false);
     setError('');
     try {
+      const needsFfmpeg = settings.audioFormat === 'mp3' || settings.embedArtwork || settings.embedMetadata;
+      if (needsFfmpeg && !await ensureEngines(false, true)) {
+        setError(t('FFmpeg 설치가 취소되어 설정을 저장하지 않았습니다.', 'Settings were not saved because FFmpeg installation was cancelled.'));
+        return;
+      }
       const savedSettings = await invoke<AppSettings>('save_settings', { settings });
       setSettings(savedSettings);
       const currentEngine = await invoke<EngineStatus>('get_engine_status');
@@ -1015,7 +974,7 @@ function SettingsPage({
           </Card>
           <Card>
             <h2 className="font-semibold text-white">{t('다운로드 엔진', 'Download engines')}</h2>
-            <p className="mt-2 text-sm text-zinc-500">{t('실행 파일은 저장소에 포함되지 않습니다. yt-dlp는 PATH 검색 또는 아래에 입력한 경로를 사용합니다.', 'Executables are not bundled. yt-dlp is found on PATH or at the configured path below.')}</p>
+            <p className="mt-2 text-sm text-zinc-500">{t('실행 파일은 앱에 포함되지 않습니다. 필요할 때 설치 동의를 요청하며, yt-dlp는 PATH나 아래의 사용자 지정 경로도 확인합니다. FFmpeg는 LGPL 공유 빌드로 설치됩니다.', 'Executables are not bundled. The app asks before installing them when needed. yt-dlp can also be found on PATH or at the custom path below. FFmpeg uses an LGPL shared build.')}</p>
             <div className="mt-4 grid gap-3 sm:grid-cols-2">
               {tools.map(({ name, status: tool }) => (
                 <div key={name} className="rounded-xl border border-white/[.07] bg-black/20 p-4">
@@ -1036,7 +995,7 @@ function SettingsPage({
                 className="mt-2 h-11 w-full rounded-xl border border-white/10 bg-black/20 px-3 text-white placeholder:text-zinc-600"
               />
               <span className="mt-1 block text-xs text-zinc-500">
-                {t('PATH 검색이 안 되면 yt-dlp 실행 파일의 전체 경로를 입력하고 설정을 저장하세요. Windows 예: C:\\Tools\\yt-dlp.exe', 'If PATH lookup fails, enter the full path to yt-dlp and save. Windows example: C:\\Tools\\yt-dlp.exe')}
+                {t('PATH에서 찾지 못하면 URL 분석 시 설치 여부를 묻습니다. 직접 지정하려면 yt-dlp 실행 파일의 전체 경로를 입력하세요.', 'If PATH lookup fails, the app offers to install yt-dlp when you analyze a URL. To use a custom copy, enter its full path.')}
               </span>
             </label>
             <div className="mt-4 flex flex-wrap items-center gap-3">
@@ -1059,7 +1018,7 @@ function SettingsPage({
                 <div className="flex items-start justify-between gap-4">
                   <div>
                     <h2 id="about-title" className="text-lg font-semibold text-white">{t('SC-dlp 정보', 'About SC-dlp')}</h2>
-                    <p className="mt-2 text-sm text-zinc-300">{t('SoundCloud 다운로드 및 라이브러리 관리 앱', 'SoundCloud downloader and library manager')}</p>
+                    <p className="mt-2 text-sm text-zinc-300">{t('SoundCloud 다운로드 앱', 'SoundCloud downloader')}</p>
                   </div>
                   <button type="button" onClick={() => setAboutOpen(false)} className="rounded-lg border border-white/10 p-2 text-zinc-400 hover:text-white" aria-label={t('닫기', 'Close')}>
                     <X size={16} />
@@ -1085,6 +1044,7 @@ export default function App() {
   const [languageLoadError, setLanguageLoadError] = useState('');
   const [engineStatus, setEngineStatus] = useState<EngineStatus | null>(null);
   const [engineStatusError, setEngineStatusError] = useState<string | null>(null);
+  const [engineInstallProgress, setEngineInstallProgress] = useState<EngineInstallProgress | null>(null);
   const [updateState, setUpdateState] = useState<UpdateState>({
     update: null,
     checking: false,
@@ -1122,6 +1082,17 @@ export default function App() {
     setEngineStatus(status);
     setEngineStatusError(null);
   }, []);
+
+  const ensureEngines = useCallback(
+    (needYtDlp: boolean, needFfmpeg: boolean) => ensureEngineAvailability(
+      needYtDlp,
+      needFfmpeg,
+      language,
+      setEngineInstallProgress,
+      updateEngineStatus,
+    ),
+    [language, updateEngineStatus],
+  );
 
   const checkForUpdates = useCallback(async () => {
     if (!isTauri()) return;
@@ -1211,6 +1182,8 @@ export default function App() {
         engineStatus={engineStatus}
         engineStatusError={engineStatusError}
         onEngineStatusChange={updateEngineStatus}
+        ensureEngines={ensureEngines}
+        engineInstallProgress={engineInstallProgress}
         updateState={updateState}
         onCheckUpdates={() => void checkForUpdates()}
         onInstallUpdate={() => void installUpdate()}
@@ -1226,6 +1199,8 @@ function AppShell({
   engineStatus,
   engineStatusError,
   onEngineStatusChange,
+  ensureEngines,
+  engineInstallProgress,
   updateState,
   onCheckUpdates,
   onInstallUpdate,
@@ -1236,6 +1211,8 @@ function AppShell({
   engineStatus: EngineStatus | null;
   engineStatusError: string | null;
   onEngineStatusChange: (status: EngineStatus) => void;
+  ensureEngines: EnsureEngines;
+  engineInstallProgress: EngineInstallProgress | null;
   updateState: UpdateState;
   onCheckUpdates: () => void;
   onInstallUpdate: () => void;
@@ -1302,6 +1279,32 @@ function AppShell({
         </header>
         <main className="mx-auto max-w-[1440px] p-4 sm:p-5 md:p-8">
           {languageLoadError && <p role="alert" className="mb-4 break-all rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300">{languageLoadError}</p>}
+          {engineInstallProgress && (
+            <section className="mb-5 rounded-xl border border-brand/30 bg-brand/5 p-4" role="status" aria-live="polite">
+              <div className="flex items-center justify-between gap-3 text-sm text-white">
+                <span>
+                  {engineInstallProgress.phase === 'preparing'
+                    ? t('엔진 설치를 준비하고 있습니다…', 'Preparing engine installation...')
+                    : engineInstallProgress.phase === 'extracting'
+                      ? t('FFmpeg 압축을 푸는 중…', 'Extracting FFmpeg...')
+                      : t(`${engineInstallProgress.tool} 다운로드 중…`, `Downloading ${engineInstallProgress.tool}...`)}
+                </span>
+                {engineInstallProgress.total > 0 && (
+                  <span className="shrink-0 text-xs text-zinc-400">
+                    {Math.floor(engineInstallProgress.downloaded / 1024 / 1024)} / {Math.ceil(engineInstallProgress.total / 1024 / 1024)} MB
+                  </span>
+                )}
+              </div>
+              {engineInstallProgress.phase === 'downloading' && engineInstallProgress.total > 0 && (
+                <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-white/10">
+                  <div
+                    className="h-full rounded-full bg-brand transition-[width]"
+                    style={{ width: `${Math.min(100, Math.round(engineInstallProgress.downloaded / engineInstallProgress.total * 100))}%` }}
+                  />
+                </div>
+              )}
+            </section>
+          )}
           {(updateState.update || updateState.error || updateState.checking) && (
             <section className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-brand/30 bg-brand/5 p-4" aria-live="polite">
               <div className="min-w-0">
@@ -1328,10 +1331,9 @@ function AppShell({
           )}
           <Routes>
             <Route path="/" element={<Dashboard />} />
-            <Route path="/playlist" element={<Playlist />} />
+            <Route path="/playlist" element={<Playlist ensureEngines={ensureEngines} />} />
             <Route path="/downloads" element={<Downloads />} />
-            <Route path="/library" element={<LibraryPage />} />
-            <Route path="/settings" element={<SettingsPage onEngineStatusChange={onEngineStatusChange} onLanguageChange={onLanguageChange} updateState={updateState} onCheckUpdates={onCheckUpdates} onInstallUpdate={onInstallUpdate} />} />
+            <Route path="/settings" element={<SettingsPage ensureEngines={ensureEngines} onEngineStatusChange={onEngineStatusChange} onLanguageChange={onLanguageChange} updateState={updateState} onCheckUpdates={onCheckUpdates} onInstallUpdate={onInstallUpdate} />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
           <footer className="mt-8 border-t border-white/[.06] pt-4 text-xs text-zinc-700">
