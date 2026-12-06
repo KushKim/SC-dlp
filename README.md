@@ -46,7 +46,7 @@ npm run tauri:dev
 
 Workflow는 `WINDOWS_SIGNING_PFX_BASE64` 및 `WINDOWS_SIGNING_PASSWORD` GitHub Actions secrets가 설정된 경우 앱 실행 파일과 설치 파일에 Authenticode 서명을 적용하고 확인합니다. 값이 없으면 기존처럼 unsigned 파일을 빌드하며, 릴리스에는 SHA-256 체크섬도 첨부합니다. 인증서는 신뢰할 수 있는 발급기관에서 별도로 취득하고, PFX와 암호를 저장소에 커밋하지 마세요. 코드 서명은 파일 출처와 무결성 확인을 돕지만 Smart App Control을 우회하거나 경고 제거를 보장하지 않습니다.
 
-Tauri 자동 업데이트는 앱 시작 시 업데이트를 확인하고, 사용자가 동의한 경우에만 서명 검증된 NSIS 업데이트를 설치합니다. 업데이트 정보는 공개 GitHub Release의 `latest.json`에서 가져옵니다. GitHub 저장소의 **Settings → Secrets and variables → Actions**에서 `TAURI_SIGNING_PRIVATE_KEY`를 생성해 개인키 파일의 전체 내용을 secret으로 저장하세요. 키에 암호를 설정했다면 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`도 secret으로 설정해야 합니다. 개인키나 암호를 소스 코드, workflow, 채팅 또는 일반 Actions variables에 넣지 마세요. 현재 공개 릴리스 v0.1.5에는 업데이트 공개키가 포함되지 않았으므로, v0.1.6은 자동 업데이트가 아닌 최초 1회 수동 설치가 필요합니다. 이 bootstrap 버전부터 이후 버전은 서명이 확인되면 앱에서 업데이트할 수 있습니다. 개인키를 잃으면 기존 공개키를 포함한 설치본에 업데이트할 수 없으므로 안전하게 백업해야 합니다. v 태그로 릴리스하기 전에 `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`의 버전과 태그가 일치해야 합니다.
+Tauri 자동 업데이트는 앱 시작 시 업데이트를 확인하고, 사용자가 동의한 경우에만 서명 검증된 NSIS 업데이트를 설치합니다. 업데이트 정보는 공개 GitHub Release의 `latest.json`에서 가져옵니다. GitHub 저장소의 **Settings → Secrets and variables → Actions**에서 `TAURI_SIGNING_PRIVATE_KEY`를 생성해 개인키 파일의 전체 내용을 secret으로 저장하세요. 키에 암호를 설정했다면 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`도 secret으로 설정해야 합니다. 개인키나 암호를 소스 코드, workflow, 채팅 또는 일반 Actions variables에 넣지 마세요. v0.1.5에는 업데이트 공개키가 없으므로 해당 버전 사용자는 v0.1.6을 최초 1회 수동 설치해야 합니다. v0.1.6부터는 서명 검증된 업데이트를 앱에서 설치할 수 있습니다. 개인키를 잃으면 기존 공개키를 포함한 설치본에 업데이트할 수 없으므로 안전하게 백업해야 합니다. v 태그로 릴리스하기 전에 `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`의 버전과 태그가 일치해야 합니다.
 
 빌드 및 테스트 명령:
 
