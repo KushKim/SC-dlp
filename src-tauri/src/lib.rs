@@ -1,6 +1,12 @@
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::time::Duration;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     env, fs,
@@ -9,13 +15,15 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Condvar, Mutex,
+        mpsc, Arc, Condvar, Mutex,
     },
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 use url::Url;
+#[cfg(windows)]
+use zip::ZipArchive;
 
 static JOB_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -172,15 +180,6 @@ pub struct DownloadJob {
     attempt: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct LibraryFile {
-    path: String,
-    name: String,
-    size: u64,
-    modified: Option<u64>,
-}
-
 fn default_duplicate_handling() -> String {
     "skip".into()
 }
@@ -219,11 +218,19 @@ struct AppState {
     active_analyses: Mutex<HashSet<String>>,
     cancelled_analyses: Mutex<HashSet<String>>,
     active_workers: Mutex<HashSet<String>>,
+    engine_install_lock: Arc<Mutex<()>>,
     shutting_down: AtomicBool,
     slot_changed: Condvar,
 }
 
 impl AppState {
+    fn engine_directory(&self) -> PathBuf {
+        self.store_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("engines")
+    }
+
     fn load(store_path: PathBuf, download_directory: PathBuf) -> Result<Self, String> {
         let store = match fs::read(&store_path) {
             Ok(contents) => {
@@ -261,6 +268,7 @@ impl AppState {
             active_analyses: Mutex::new(HashSet::new()),
             cancelled_analyses: Mutex::new(HashSet::new()),
             active_workers: Mutex::new(HashSet::new()),
+            engine_install_lock: Arc::new(Mutex::new(())),
             shutting_down: AtomicBool::new(false),
             slot_changed: Condvar::new(),
         };
@@ -403,6 +411,32 @@ impl AppState {
         }
     }
 
+    fn wait_for_required_engines(&self) -> Result<bool, String> {
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| "앱 설정 잠금에 실패했습니다.".to_string())?;
+        loop {
+            if self.shutting_down.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            let engine_directory = self.engine_directory();
+            let has_yt_dlp =
+                yt_dlp_executable(&store.settings.yt_dlp_path, &engine_directory).is_ok();
+            let needs_ffmpeg = store.settings.audio_format == "mp3"
+                || store.settings.embed_artwork
+                || store.settings.embed_metadata;
+            let has_ffmpeg = !needs_ffmpeg || ffmpeg_executable(&engine_directory).is_ok();
+            if has_yt_dlp && has_ffmpeg {
+                return Ok(true);
+            }
+            store = self
+                .slot_changed
+                .wait(store)
+                .map_err(|_| "엔진 대기 중 잠금을 얻지 못했습니다.".to_string())?;
+        }
+    }
+
     fn release_worker(&self, id: &str) {
         if let Ok(_store) = self.store.lock() {
             if let Ok(mut active_workers) = self.active_workers.lock() {
@@ -505,6 +539,16 @@ pub struct EngineStatus {
     pub ffmpeg: ToolStatus,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[cfg(windows)]
+#[serde(rename_all = "camelCase")]
+struct EngineInstallProgress {
+    tool: String,
+    phase: String,
+    downloaded: u64,
+    total: u64,
+}
+
 fn locate_executable(names: &[&str]) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
     env::split_paths(&path)
@@ -512,12 +556,21 @@ fn locate_executable(names: &[&str]) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-fn inspect_tool(names: &[&str], version_argument: &str) -> ToolStatus {
-    let Some(executable) = locate_executable(names) else {
+fn locate_engine(names: &[&str], managed_directory: &Path) -> Option<PathBuf> {
+    locate_executable(names).or_else(|| {
+        names
+            .iter()
+            .map(|name| managed_directory.join(name))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+fn inspect_engine(names: &[&str], version_argument: &str, managed_directory: &Path) -> ToolStatus {
+    let Some(executable) = locate_engine(names, managed_directory) else {
         return ToolStatus {
             available: false,
             version: None,
-            error: Some("실행 파일을 PATH에서 찾지 못했습니다.".into()),
+            error: Some("실행 파일을 PATH 또는 앱 엔진 폴더에서 찾지 못했습니다.".into()),
         };
     };
     inspect_executable(&executable, version_argument)
@@ -566,7 +619,7 @@ fn validate_soundcloud_url(value: &str) -> Result<String, String> {
     Ok(parsed.to_string())
 }
 
-fn yt_dlp_executable(configured_path: &str) -> Result<PathBuf, String> {
+fn yt_dlp_executable(configured_path: &str, managed_directory: &Path) -> Result<PathBuf, String> {
     let configured_path = configured_path.trim();
     if !configured_path.is_empty() {
         let configured = PathBuf::from(configured_path);
@@ -584,18 +637,383 @@ fn yt_dlp_executable(configured_path: &str) -> Result<PathBuf, String> {
     #[cfg(not(windows))]
     let names = ["yt-dlp"];
 
-    locate_executable(&names)
-        .ok_or_else(|| "yt-dlp를 찾을 수 없습니다. 설치 후 PATH에 추가하세요.".into())
+    locate_engine(&names, managed_directory)
+        .ok_or_else(|| "yt-dlp를 찾을 수 없습니다. 엔진 자동 설치를 실행하세요.".into())
 }
 
-fn ffmpeg_executable() -> Result<PathBuf, String> {
+fn ffmpeg_executable(managed_directory: &Path) -> Result<PathBuf, String> {
     #[cfg(windows)]
     let names = ["ffmpeg.exe", "ffmpeg"];
     #[cfg(not(windows))]
     let names = ["ffmpeg"];
 
-    locate_executable(&names)
-        .ok_or_else(|| "FFmpeg가 필요합니다. 설치 후 PATH에 추가하세요.".into())
+    locate_engine(&names, &managed_directory.join("ffmpeg").join("bin"))
+        .ok_or_else(|| "FFmpeg가 필요합니다. 엔진 자동 설치를 실행하세요.".into())
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct ReleaseAsset {
+    url: Url,
+    sha256: String,
+    size: u64,
+}
+
+#[cfg(windows)]
+fn release_asset(
+    client: &reqwest::blocking::Client,
+    api_url: &str,
+    repository: &str,
+    asset_name: &str,
+    max_size: u64,
+) -> Result<ReleaseAsset, String> {
+    let response = client
+        .get(api_url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .map_err(|error| format!("엔진 배포 정보를 가져오지 못했습니다: {error}"))?;
+    let release: serde_json::Value = response
+        .json()
+        .map_err(|error| format!("엔진 배포 정보가 올바른 JSON이 아닙니다: {error}"))?;
+    let asset = release["assets"]
+        .as_array()
+        .and_then(|assets| {
+            assets
+                .iter()
+                .find(|asset| asset["name"].as_str() == Some(asset_name))
+        })
+        .ok_or_else(|| format!("GitHub 릴리스에서 {asset_name} 파일을 찾지 못했습니다."))?;
+    let url = asset["browser_download_url"]
+        .as_str()
+        .ok_or_else(|| "배포 파일 URL이 없습니다.".to_string())?
+        .parse::<Url>()
+        .map_err(|error| format!("배포 파일 URL이 올바르지 않습니다: {error}"))?;
+    let expected_path_prefix = format!("/{repository}/releases/download/");
+    if url.scheme() != "https"
+        || url.host_str() != Some("github.com")
+        || !url.path().starts_with(&expected_path_prefix)
+    {
+        return Err("배포 파일 주소가 허용된 GitHub 저장소와 일치하지 않습니다.".into());
+    }
+    let digest = asset["digest"]
+        .as_str()
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| "GitHub 배포 정보에 유효한 SHA-256 체크섬이 없습니다.".to_string())?
+        .to_ascii_lowercase();
+    let size = asset["size"]
+        .as_u64()
+        .filter(|size| *size > 0 && *size <= max_size)
+        .ok_or_else(|| "엔진 파일 크기가 허용 범위를 벗어났습니다.".to_string())?;
+    Ok(ReleaseAsset {
+        url,
+        sha256: digest,
+        size,
+    })
+}
+
+#[cfg(windows)]
+fn download_verified_asset(
+    client: &reqwest::blocking::Client,
+    asset: &ReleaseAsset,
+    destination: &Path,
+    tool: &str,
+    app: &AppHandle,
+) -> Result<(), String> {
+    let temporary_path = destination.with_extension("download");
+    let result = (|| {
+        let response = client
+            .get(asset.url.clone())
+            .send()
+            .and_then(reqwest::blocking::Response::error_for_status)
+            .map_err(|error| format!("{tool} 다운로드를 시작하지 못했습니다: {error}"))?;
+        if response
+            .content_length()
+            .is_some_and(|length| length != asset.size)
+        {
+            return Err(format!("{tool} 파일 크기가 배포 정보와 일치하지 않습니다."));
+        }
+        let mut response = response;
+        let mut file = fs::File::create(&temporary_path)
+            .map_err(|error| format!("{tool} 임시 파일을 만들 수 없습니다: {error}"))?;
+        let mut hasher = Sha256::new();
+        let mut downloaded = 0u64;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut last_reported = 0u64;
+        loop {
+            let count = response
+                .read(&mut buffer)
+                .map_err(|error| format!("{tool} 다운로드 중 오류가 발생했습니다: {error}"))?;
+            if count == 0 {
+                break;
+            }
+            downloaded = downloaded.saturating_add(count as u64);
+            if downloaded > asset.size {
+                return Err(format!("{tool} 다운로드가 예상 크기를 초과했습니다."));
+            }
+            hasher.update(&buffer[..count]);
+            file.write_all(&buffer[..count])
+                .map_err(|error| format!("{tool} 임시 파일에 쓸 수 없습니다: {error}"))?;
+            if downloaded - last_reported >= 512 * 1024 || downloaded == asset.size {
+                let _ = app.emit(
+                    "engine-install-progress",
+                    EngineInstallProgress {
+                        tool: tool.into(),
+                        phase: "downloading".into(),
+                        downloaded,
+                        total: asset.size,
+                    },
+                );
+                last_reported = downloaded;
+            }
+        }
+        file.flush()
+            .map_err(|error| format!("{tool} 파일을 저장할 수 없습니다: {error}"))?;
+        if downloaded != asset.size {
+            return Err(format!("{tool} 다운로드가 예상보다 짧습니다."));
+        }
+        let actual_digest = format!("{:x}", hasher.finalize());
+        if actual_digest != asset.sha256 {
+            return Err(format!("{tool} SHA-256 검증에 실패했습니다."));
+        }
+        if destination.exists() {
+            fs::remove_file(destination)
+                .map_err(|error| format!("{tool} 기존 실행 파일을 교체할 수 없습니다: {error}"))?;
+        }
+        fs::rename(&temporary_path, destination)
+            .map_err(|error| format!("{tool} 파일을 설치 위치로 옮길 수 없습니다: {error}"))?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if let Err(cleanup_error) = fs::remove_file(&temporary_path) {
+            if cleanup_error.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!(
+                    "{error} 임시 파일 정리도 실패했습니다: {cleanup_error}"
+                ));
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn extract_ffmpeg_bin(archive_path: &Path, destination: &Path) -> Result<(), String> {
+    const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+    fs::create_dir_all(destination)
+        .map_err(|error| format!("FFmpeg 임시 폴더를 만들 수 없습니다: {error}"))?;
+    let archive_file = fs::File::open(archive_path)
+        .map_err(|error| format!("FFmpeg 압축 파일을 열 수 없습니다: {error}"))?;
+    let mut archive = ZipArchive::new(archive_file)
+        .map_err(|error| format!("FFmpeg 압축 파일이 올바르지 않습니다: {error}"))?;
+    let mut copied_files = 0usize;
+    let mut extracted_bytes = 0u64;
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|error| format!("FFmpeg 압축 항목을 읽을 수 없습니다: {error}"))?;
+        if !entry.is_file() {
+            continue;
+        }
+        let name = entry
+            .name()
+            .map_err(|error| format!("FFmpeg 압축 항목 이름을 읽을 수 없습니다: {error}"))?;
+        let components = name.split('/').collect::<Vec<_>>();
+        let Some(bin_index) = components.iter().rposition(|component| *component == "bin") else {
+            continue;
+        };
+        if bin_index + 2 != components.len() {
+            continue;
+        }
+        let filename = components[bin_index + 1];
+        let is_executable = filename.ends_with(".exe");
+        let is_library = filename.ends_with(".dll");
+        if !(is_executable || is_library)
+            || !filename
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            continue;
+        }
+        extracted_bytes = extracted_bytes
+            .checked_add(entry.size())
+            .filter(|size| *size <= MAX_EXTRACTED_BYTES)
+            .ok_or_else(|| {
+                "FFmpeg 압축 파일의 해제 크기가 허용 범위를 초과했습니다.".to_string()
+            })?;
+        let mut output = fs::File::create(destination.join(filename))
+            .map_err(|error| format!("FFmpeg 파일을 풀 수 없습니다: {error}"))?;
+        let copied = std::io::copy(&mut entry, &mut output)
+            .map_err(|error| format!("FFmpeg 파일을 풀 수 없습니다: {error}"))?;
+        if copied != entry.size() {
+            return Err("압축 해제한 FFmpeg 파일 크기가 올바르지 않습니다.".into());
+        }
+        copied_files += 1;
+    }
+    if copied_files == 0 || !destination.join("ffmpeg.exe").is_file() {
+        return Err("압축 파일에서 FFmpeg 실행 파일을 찾지 못했습니다.".into());
+    }
+    Ok(())
+}
+
+fn install_requested_engines(
+    app: &AppHandle,
+    engine_directory: &Path,
+    configured_yt_dlp_path: &str,
+    need_yt_dlp: bool,
+    need_ffmpeg: bool,
+) -> Result<(), String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (
+            app,
+            engine_directory,
+            configured_yt_dlp_path,
+            need_yt_dlp,
+            need_ffmpeg,
+        );
+        Err("자동 엔진 설치는 현재 Windows에서만 지원합니다.".into())
+    }
+
+    #[cfg(windows)]
+    {
+        const YT_DLP_API: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
+        const FFMPEG_API: &str =
+            "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/latest";
+        const MAX_YT_DLP_BYTES: u64 = 50 * 1024 * 1024;
+        const MAX_FFMPEG_BYTES: u64 = 150 * 1024 * 1024;
+        let client = reqwest::blocking::Client::builder()
+            .user_agent("SC-dlp")
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(900))
+            .build()
+            .map_err(|error| format!("엔진 다운로드를 준비할 수 없습니다: {error}"))?;
+        fs::create_dir_all(engine_directory)
+            .map_err(|error| format!("앱 엔진 폴더를 만들 수 없습니다: {error}"))?;
+
+        if need_yt_dlp {
+            if !configured_yt_dlp_path.trim().is_empty() {
+                return Err(
+                    "설정한 yt-dlp 경로를 사용할 수 없습니다. 설정에서 경로를 비우거나 실행 파일을 복구하세요."
+                        .into(),
+                );
+            }
+            #[cfg(windows)]
+            let names = ["yt-dlp.exe", "yt-dlp"];
+            if !inspect_engine(names.as_slice(), "--version", engine_directory).available {
+                let asset = release_asset(
+                    &client,
+                    YT_DLP_API,
+                    "yt-dlp/yt-dlp",
+                    "yt-dlp.exe",
+                    MAX_YT_DLP_BYTES,
+                )?;
+                let executable = engine_directory.join("yt-dlp.exe");
+                download_verified_asset(&client, &asset, &executable, "yt-dlp", app)?;
+                let status = inspect_executable(&executable, "--version");
+                if !status.available {
+                    let _ = fs::remove_file(&executable);
+                    return Err(status
+                        .error
+                        .unwrap_or_else(|| "설치한 yt-dlp를 실행할 수 없습니다.".into()));
+                }
+            }
+        }
+
+        if need_ffmpeg {
+            #[cfg(windows)]
+            let names = ["ffmpeg.exe", "ffmpeg"];
+            let ffmpeg_directory = engine_directory.join("ffmpeg").join("bin");
+            if !inspect_engine(names.as_slice(), "-version", &ffmpeg_directory).available {
+                let asset_name = "ffmpeg-master-latest-win64-lgpl-shared.zip";
+                let asset = release_asset(
+                    &client,
+                    FFMPEG_API,
+                    "FFmpeg-Builds/FFmpeg-Builds",
+                    asset_name,
+                    MAX_FFMPEG_BYTES,
+                )?;
+                let archive_path = engine_directory.join("ffmpeg.zip");
+                download_verified_asset(&client, &asset, &archive_path, "FFmpeg", app)?;
+                let install_root = engine_directory.join(format!(
+                    "ffmpeg-install-{}",
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                ));
+                let temporary_bin = install_root.join("bin");
+                let _ = app.emit(
+                    "engine-install-progress",
+                    EngineInstallProgress {
+                        tool: "FFmpeg".into(),
+                        phase: "extracting".into(),
+                        downloaded: asset.size,
+                        total: asset.size,
+                    },
+                );
+                let extraction = extract_ffmpeg_bin(&archive_path, &temporary_bin);
+                let archive_cleanup_error = fs::remove_file(&archive_path)
+                    .err()
+                    .filter(|error| error.kind() != std::io::ErrorKind::NotFound);
+                if let Err(error) = extraction {
+                    let error = match archive_cleanup_error {
+                        Some(cleanup_error) => {
+                            format!("{error} FFmpeg 압축 파일 정리도 실패했습니다: {cleanup_error}")
+                        }
+                        None => error,
+                    };
+                    if let Err(cleanup_error) = fs::remove_dir_all(&install_root) {
+                        return Err(format!(
+                            "{error} 임시 파일 정리도 실패했습니다: {cleanup_error}"
+                        ));
+                    }
+                    return Err(error);
+                }
+                if let Some(error) = archive_cleanup_error {
+                    if let Err(cleanup_error) = fs::remove_dir_all(&install_root) {
+                        return Err(format!(
+                            "FFmpeg 압축 파일을 정리하지 못했습니다: {error}; 임시 폴더 정리도 실패했습니다: {cleanup_error}"
+                        ));
+                    }
+                    return Err(format!("FFmpeg 압축 파일을 정리하지 못했습니다: {error}"));
+                }
+                let version = inspect_executable(&temporary_bin.join("ffmpeg.exe"), "-version");
+                if !version.available {
+                    let version_error = version
+                        .error
+                        .unwrap_or_else(|| "설치한 FFmpeg를 실행할 수 없습니다.".into());
+                    if let Err(cleanup_error) = fs::remove_dir_all(&install_root) {
+                        return Err(format!(
+                            "{version_error} 임시 파일 정리도 실패했습니다: {cleanup_error}"
+                        ));
+                    }
+                    return Err(version_error);
+                }
+                let final_root = engine_directory.join("ffmpeg");
+                if final_root.exists() {
+                    if let Err(error) = fs::remove_dir_all(&final_root) {
+                        if let Err(cleanup_error) = fs::remove_dir_all(&install_root) {
+                            return Err(format!(
+                                "기존 앱 FFmpeg를 교체할 수 없습니다: {error}; 임시 폴더 정리도 실패했습니다: {cleanup_error}"
+                            ));
+                        }
+                        return Err(format!("기존 앱 FFmpeg를 교체할 수 없습니다: {error}"));
+                    }
+                }
+                if let Err(error) = fs::rename(&install_root, &final_root) {
+                    if let Err(cleanup_error) = fs::remove_dir_all(&install_root) {
+                        return Err(format!(
+                            "FFmpeg를 설치할 수 없습니다: {error}; 임시 폴더 정리도 실패했습니다: {cleanup_error}"
+                        ));
+                    }
+                    return Err(format!("FFmpeg를 설치할 수 없습니다: {error}"));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn error_excerpt(output: &[u8]) -> String {
@@ -777,7 +1195,7 @@ fn analyze_url_blocking(
         .settings
         .yt_dlp_path
         .clone();
-    let mut command = Command::new(yt_dlp_executable(&yt_dlp_path)?);
+    let mut command = Command::new(yt_dlp_executable(&yt_dlp_path, &state.engine_directory())?);
     command
         .args(metadata_arguments(&url))
         .stdout(Stdio::piped())
@@ -1078,6 +1496,14 @@ fn start_scheduler(app: AppHandle) -> Result<(), String> {
         .spawn(move || {
             let state = scheduler_app.state::<AppState>();
             loop {
+                match state.wait_for_required_engines() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => {
+                        eprintln!("Failed to check required download engines: {error}");
+                        break;
+                    }
+                }
                 let job = match state.claim_next_job() {
                     Ok(Some(job)) => job,
                     Ok(None) => break,
@@ -1229,9 +1655,9 @@ fn execute_download(
 
     let needs_ffmpeg =
         settings.audio_format == "mp3" || settings.embed_artwork || settings.embed_metadata;
-    if needs_ffmpeg {
-        let _ = ffmpeg_executable()?;
-    }
+    let ffmpeg_path = needs_ffmpeg
+        .then(|| ffmpeg_executable(&state.engine_directory()))
+        .transpose()?;
 
     let filename = format!(
         "{} - {} [{}]",
@@ -1245,7 +1671,10 @@ fn execute_download(
         filename
     };
     let output_template = directory.join(format!("{filename}.%(ext)s"));
-    let mut command = Command::new(yt_dlp_executable(&settings.yt_dlp_path)?);
+    let mut command = Command::new(yt_dlp_executable(
+        &settings.yt_dlp_path,
+        &state.engine_directory(),
+    )?);
     command
         .args(download_performance_arguments(settings.max_concurrent))
         .args([
@@ -1276,6 +1705,9 @@ fn execute_download(
                 "--audio-quality",
             ])
             .arg(format!("{}K", settings.audio_quality));
+    }
+    if let Some(ffmpeg_path) = ffmpeg_path {
+        command.arg("--ffmpeg-location").arg(ffmpeg_path);
     }
     if settings.embed_artwork {
         command.arg("--embed-thumbnail");
@@ -1531,7 +1963,7 @@ fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
 fn save_settings(settings: AppSettings, state: State<'_, AppState>) -> Result<AppSettings, String> {
     settings.validate()?;
     if !settings.yt_dlp_path.trim().is_empty() {
-        let executable = yt_dlp_executable(&settings.yt_dlp_path)?;
+        let executable = yt_dlp_executable(&settings.yt_dlp_path, Path::new(""))?;
         let status = inspect_executable(&executable, "--version");
         if !status.available {
             return Err(status
@@ -1549,6 +1981,7 @@ fn save_settings(settings: AppSettings, state: State<'_, AppState>) -> Result<Ap
         store.settings = previous_settings;
         return Err(error);
     }
+    state.slot_changed.notify_all();
     Ok(store.settings.clone())
 }
 
@@ -1608,7 +2041,7 @@ fn protect_app_data_targets(path: &str, state: &AppState) -> Result<(), String> 
 fn validate_settings_for_import(settings: &AppSettings) -> Result<(), String> {
     settings.validate()?;
     if !settings.yt_dlp_path.trim().is_empty() {
-        let executable = yt_dlp_executable(&settings.yt_dlp_path)?;
+        let executable = yt_dlp_executable(&settings.yt_dlp_path, Path::new(""))?;
         let status = inspect_executable(&executable, "--version");
         if !status.available {
             return Err(status
@@ -1687,10 +2120,11 @@ fn export_diagnostics(path: String, state: State<'_, AppState>) -> Result<(), St
     let (yt_dlp_names, ffmpeg_names) = (["yt-dlp.exe", "yt-dlp"], ["ffmpeg.exe", "ffmpeg"]);
     #[cfg(not(windows))]
     let (yt_dlp_names, ffmpeg_names) = (["yt-dlp", "yt-dlp"], ["ffmpeg", "ffmpeg"]);
+    let engine_directory = state.engine_directory();
     let yt_dlp = if settings.yt_dlp_path.trim().is_empty() {
-        inspect_tool(&yt_dlp_names, "--version")
+        inspect_engine(&yt_dlp_names, "--version", &engine_directory)
     } else {
-        yt_dlp_executable(&settings.yt_dlp_path)
+        yt_dlp_executable(&settings.yt_dlp_path, &engine_directory)
             .map(|path| inspect_executable(&path, "--version"))
             .unwrap_or(ToolStatus {
                 available: false,
@@ -1698,7 +2132,11 @@ fn export_diagnostics(path: String, state: State<'_, AppState>) -> Result<(), St
                 error: Some("Configured executable could not be inspected.".into()),
             })
     };
-    let ffmpeg = inspect_tool(&ffmpeg_names, "-version");
+    let ffmpeg = inspect_engine(
+        &ffmpeg_names,
+        "-version",
+        &engine_directory.join("ffmpeg").join("bin"),
+    );
     let summary = DiagnosticsSummary {
         app_version: env!("CARGO_PKG_VERSION"),
         operating_system: env::consts::OS,
@@ -1765,10 +2203,11 @@ fn get_engine_status(state: State<'_, AppState>) -> Result<EngineStatus, String>
         .settings
         .yt_dlp_path
         .clone();
+    let engine_directory = state.engine_directory();
     let yt_dlp = if configured_path.trim().is_empty() {
-        inspect_tool(&yt_dlp_names, "--version")
+        inspect_engine(&yt_dlp_names, "--version", &engine_directory)
     } else {
-        match yt_dlp_executable(&configured_path) {
+        match yt_dlp_executable(&configured_path, &engine_directory) {
             Ok(path) => inspect_executable(&path, "--version"),
             Err(error) => ToolStatus {
                 available: false,
@@ -1780,8 +2219,55 @@ fn get_engine_status(state: State<'_, AppState>) -> Result<EngineStatus, String>
 
     Ok(EngineStatus {
         yt_dlp,
-        ffmpeg: inspect_tool(&ffmpeg_names, "-version"),
+        ffmpeg: inspect_engine(
+            &ffmpeg_names,
+            "-version",
+            &engine_directory.join("ffmpeg").join("bin"),
+        ),
     })
+}
+
+#[tauri::command]
+async fn install_missing_engines(
+    need_yt_dlp: bool,
+    need_ffmpeg: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EngineStatus, String> {
+    if !need_yt_dlp && !need_ffmpeg {
+        return Err("설치할 엔진을 선택하지 않았습니다.".into());
+    }
+    let engine_directory = state.engine_directory();
+    let configured_path = state
+        .store
+        .lock()
+        .map_err(|_| "앱 설정 잠금에 실패했습니다.".to_string())?
+        .settings
+        .yt_dlp_path
+        .clone();
+    let install_lock = Arc::clone(&state.engine_install_lock);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = install_lock
+            .lock()
+            .map_err(|_| "엔진 설치 잠금을 얻지 못했습니다.".to_string())?;
+        install_requested_engines(
+            &app,
+            &engine_directory,
+            &configured_path,
+            need_yt_dlp,
+            need_ffmpeg,
+        )
+    })
+    .await
+    .map_err(|error| format!("엔진 설치 작업이 중단되었습니다: {error}"))??;
+    {
+        let _store = state
+            .store
+            .lock()
+            .map_err(|_| "앱 설정 잠금에 실패했습니다.".to_string())?;
+        state.slot_changed.notify_all();
+    }
+    get_engine_status(state)
 }
 
 #[tauri::command]
@@ -1883,21 +2369,42 @@ fn remove_download_jobs(
     Ok(store.jobs.clone())
 }
 
-fn library_track_ids(directory: &Path) -> Result<HashSet<String>, String> {
+fn downloaded_track_ids(directory: &Path) -> Result<HashSet<String>, String> {
     if !directory.is_dir() {
         return Ok(HashSet::new());
     }
-    let files = collect_library_files(directory)?;
-    Ok(files
-        .into_iter()
-        .filter_map(|file| {
-            let filename = Path::new(&file.name).file_stem()?.to_str()?;
-            let start = filename.rfind('[')? + 1;
-            let end = filename[start..].find(']')? + start;
-            let id = filename[start..end].trim();
-            (!id.is_empty()).then(|| id.to_string())
-        })
-        .collect())
+    let mut ids = HashSet::new();
+    let mut pending_directories = vec![directory.to_path_buf()];
+    while let Some(current_directory) = pending_directories.pop() {
+        let entries = fs::read_dir(current_directory)
+            .map_err(|error| format!("다운로드 폴더를 읽을 수 없습니다: {error}"))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|error| format!("다운로드 항목을 읽을 수 없습니다: {error}"))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|error| format!("파일 종류를 확인할 수 없습니다: {error}"))?;
+            if file_type.is_dir() {
+                pending_directories.push(entry.path());
+            } else if file_type.is_file() && is_audio_file(&entry.path()) {
+                let path = entry.path();
+                let Some(filename) = path.file_stem().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let Some(start) = filename.rfind('[').map(|index| index + 1) else {
+                    continue;
+                };
+                let Some(end) = filename[start..].find(']').map(|index| index + start) else {
+                    continue;
+                };
+                let id = filename[start..end].trim();
+                if !id.is_empty() {
+                    ids.insert(id.to_string());
+                }
+            }
+        }
+    }
+    Ok(ids)
 }
 
 fn track_key(track: &TrackMetadata) -> String {
@@ -1946,7 +2453,7 @@ fn get_downloaded_track_ids(
             store.jobs.clone(),
         )
     };
-    let ids = library_track_ids(&directory)?;
+    let ids = downloaded_track_ids(&directory)?;
     Ok(tracks
         .iter()
         .filter_map(|track| {
@@ -2000,7 +2507,7 @@ fn queue_downloads(
             .map_err(|_| "다운로드 대기열 잠금에 실패했습니다.".to_string())?;
         (store.settings.clone(), store.jobs.clone())
     };
-    let existing_ids = library_track_ids(Path::new(&settings.download_directory))?;
+    let existing_ids = downloaded_track_ids(Path::new(&settings.download_directory))?;
     let mut encountered = HashSet::new();
     let mut skipped_duplicates = 0;
     let selected = selected
@@ -2178,114 +2685,6 @@ fn retry_download(
     Ok(job)
 }
 
-fn library_directory(state: &AppState) -> Result<PathBuf, String> {
-    let directory = state
-        .store
-        .lock()
-        .map_err(|_| "앱 설정 잠금에 실패했습니다.".to_string())?
-        .settings
-        .download_directory
-        .clone();
-    let directory = fs::canonicalize(directory)
-        .map_err(|error| format!("다운로드 폴더에 접근할 수 없습니다: {error}"))?;
-    if !directory.is_dir() {
-        return Err("다운로드 위치가 폴더가 아닙니다.".into());
-    }
-    Ok(directory)
-}
-
-fn resolve_library_file(state: &AppState, path: &str) -> Result<PathBuf, String> {
-    let root = library_directory(state)?;
-    let file = fs::canonicalize(path)
-        .map_err(|error| format!("라이브러리 파일에 접근할 수 없습니다: {error}"))?;
-    if !file.starts_with(&root) || file == root || !file.is_file() || !is_audio_file(&file) {
-        return Err("설정된 다운로드 폴더의 오디오 파일만 선택할 수 있습니다.".into());
-    }
-    Ok(file)
-}
-
-#[tauri::command]
-fn get_library_files(state: State<'_, AppState>) -> Result<Vec<LibraryFile>, String> {
-    let directory = library_directory(&state)?;
-    collect_library_files(&directory)
-}
-
-fn collect_library_files(directory: &Path) -> Result<Vec<LibraryFile>, String> {
-    let mut files = Vec::new();
-    let mut pending_directories = vec![directory.to_path_buf()];
-    while let Some(current_directory) = pending_directories.pop() {
-        let entries = fs::read_dir(&current_directory)
-            .map_err(|error| format!("라이브러리 폴더를 읽을 수 없습니다: {error}"))?;
-        for entry in entries {
-            let entry =
-                entry.map_err(|error| format!("라이브러리 항목을 읽을 수 없습니다: {error}"))?;
-            let file_type = entry
-                .file_type()
-                .map_err(|error| format!("파일 종류를 확인할 수 없습니다: {error}"))?;
-            if file_type.is_dir() {
-                pending_directories.push(entry.path());
-                continue;
-            }
-            if !file_type.is_file() {
-                continue;
-            }
-            let path = entry.path();
-            if !is_audio_file(&path) {
-                continue;
-            }
-            let metadata = entry
-                .metadata()
-                .map_err(|error| format!("파일 정보를 읽을 수 없습니다: {error}"))?;
-            let modified = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .map(|duration| duration.as_secs());
-            files.push(LibraryFile {
-                path: path.to_string_lossy().into_owned(),
-                name: entry.file_name().to_string_lossy().into_owned(),
-                size: metadata.len(),
-                modified,
-            });
-        }
-    }
-    files.sort_by_key(|file| (file.name.to_lowercase(), file.path.to_lowercase()));
-    Ok(files)
-}
-
-#[tauri::command]
-fn delete_library_file(path: String, state: State<'_, AppState>) -> Result<(), String> {
-    let file = resolve_library_file(&state, &path)?;
-    fs::remove_file(file).map_err(|error| format!("파일을 삭제할 수 없습니다: {error}"))
-}
-
-fn open_path(path: &Path) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    let mut command = Command::new("explorer.exe");
-    #[cfg(target_os = "macos")]
-    let mut command = Command::new("open");
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = Command::new("xdg-open");
-
-    command
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("파일 또는 폴더를 열 수 없습니다: {error}"))
-}
-
-#[tauri::command]
-fn open_library_file(path: String, state: State<'_, AppState>) -> Result<(), String> {
-    open_path(&resolve_library_file(&state, &path)?)
-}
-
-#[tauri::command]
-fn open_library_folder(state: State<'_, AppState>) -> Result<(), String> {
-    open_path(&library_directory(&state)?)
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -2321,10 +2720,7 @@ pub fn run() {
             cancel_download,
             cancel_all_downloads,
             retry_download,
-            get_library_files,
-            delete_library_file,
-            open_library_file,
-            open_library_folder
+            install_missing_engines
         ])
         .build(tauri::generate_context!())
         .expect("failed to build SoundCloud Downloader");
@@ -2339,12 +2735,13 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::inspect_executable;
     use super::{
-        collect_library_files, download_output_directory, download_performance_arguments,
-        inspect_executable, library_track_ids, metadata_arguments, migrate_settings_value,
-        parse_tracks, playlist_name_from_entry, playlist_name_from_url,
-        playlist_progress_from_line, protect_app_data_targets, remove_jobs_by_id,
-        reorder_queued_jobs, resolve_library_file, safe_filename_component,
+        download_output_directory, download_performance_arguments, downloaded_track_ids,
+        metadata_arguments, migrate_settings_value, parse_tracks, playlist_name_from_entry,
+        playlist_name_from_url, playlist_progress_from_line, protect_app_data_targets,
+        remove_jobs_by_id, reorder_queued_jobs, safe_filename_component,
         track_already_queued_or_downloaded, validate_soundcloud_url, yt_dlp_executable,
         AppSettings, AppState, DownloadJob, JobStatus, Store, TrackMetadata,
     };
@@ -2571,10 +2968,10 @@ mod tests {
         fs::write(&executable, "tool").unwrap();
 
         assert_eq!(
-            yt_dlp_executable(executable.to_str().unwrap()).unwrap(),
+            yt_dlp_executable(executable.to_str().unwrap(), &directory).unwrap(),
             executable
         );
-        assert!(yt_dlp_executable("relative/yt-dlp").is_err());
+        assert!(yt_dlp_executable("relative/yt-dlp", &directory).is_err());
 
         fs::remove_dir_all(directory).unwrap();
     }
@@ -2626,35 +3023,20 @@ mod tests {
     }
 
     #[test]
-    fn library_paths_are_confined_to_the_configured_download_directory() {
+    fn downloaded_track_ids_include_playlist_subfolders() {
         let directory = test_directory();
-        let downloads = directory.join("Downloads");
-        let outside = directory.join("outside.mp3");
-        let playlist_directory = downloads.join("Playlist");
+        let playlist_directory = directory.join("Playlist");
         fs::create_dir_all(&playlist_directory).unwrap();
-        let inside = downloads.join("track.mp3");
-        let nested = playlist_directory.join("nested.mp3");
-        fs::write(&inside, b"audio").unwrap();
-        fs::write(&nested, b"audio").unwrap();
-        fs::write(&outside, b"audio").unwrap();
-        let state = AppState::load(directory.join("app-state.json"), downloads).unwrap();
+        fs::write(
+            playlist_directory.join("Artist - Song [12345].mp3"),
+            b"audio",
+        )
+        .unwrap();
+        fs::write(playlist_directory.join("not-audio [67890].txt"), b"text").unwrap();
 
-        assert!(resolve_library_file(&state, inside.to_str().unwrap()).is_ok());
-        assert!(resolve_library_file(&state, nested.to_str().unwrap()).is_ok());
-        assert!(resolve_library_file(&state, outside.to_str().unwrap()).is_err());
-        let files = collect_library_files(&directory.join("Downloads")).unwrap();
-        assert_eq!(files.len(), 2);
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn library_track_ids_are_detected_for_incremental_playlist_selection() {
-        let directory = test_directory();
-        fs::create_dir_all(&directory).unwrap();
-        fs::write(directory.join("Artist - Song [12345].mp3"), b"audio").unwrap();
-
-        let ids = library_track_ids(&directory).unwrap();
+        let ids = downloaded_track_ids(&directory).unwrap();
         assert!(ids.contains("12345"));
+        assert!(!ids.contains("67890"));
 
         fs::remove_dir_all(directory).unwrap();
     }
