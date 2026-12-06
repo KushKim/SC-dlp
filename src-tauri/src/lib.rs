@@ -958,9 +958,12 @@ fn install_requested_engines(
                     .err()
                     .filter(|error| error.kind() != std::io::ErrorKind::NotFound);
                 if let Err(error) = extraction {
-                    let error = archive_cleanup_error.map_or(error, |cleanup_error| {
-                        format!("{error} FFmpeg 압축 파일 정리도 실패했습니다: {cleanup_error}")
-                    });
+                    let error = match archive_cleanup_error {
+                        Some(cleanup_error) => {
+                            format!("{error} FFmpeg 압축 파일 정리도 실패했습니다: {cleanup_error}")
+                        }
+                        None => error,
+                    };
                     if let Err(cleanup_error) = fs::remove_dir_all(&install_root) {
                         return Err(format!(
                             "{error} 임시 파일 정리도 실패했습니다: {cleanup_error}"
@@ -2732,11 +2735,13 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::inspect_executable;
     use super::{
         download_output_directory, download_performance_arguments, downloaded_track_ids,
-        inspect_executable, metadata_arguments, migrate_settings_value, parse_tracks,
-        playlist_name_from_entry, playlist_name_from_url, playlist_progress_from_line,
-        protect_app_data_targets, remove_jobs_by_id, reorder_queued_jobs, safe_filename_component,
+        metadata_arguments, migrate_settings_value, parse_tracks, playlist_name_from_entry,
+        playlist_name_from_url, playlist_progress_from_line, protect_app_data_targets,
+        remove_jobs_by_id, reorder_queued_jobs, safe_filename_component,
         track_already_queued_or_downloaded, validate_soundcloud_url, yt_dlp_executable,
         AppSettings, AppState, DownloadJob, JobStatus, Store, TrackMetadata,
     };
